@@ -33,7 +33,7 @@ v1 core complete. Three language parsers, three
 code sources, a persisted queryable graph with history and diffing, full
 ownership resolution, all five spec'd alert types (including
 signature-level breaking-change detection), and both JSON and DOT
-export — all covered by 376 passing tests. Some gaps are known and listed
+export — all covered by 403 passing tests. Some gaps are known and listed
 in [Known limitations](#known-limitations).
 
 | Area | What's there |
@@ -180,6 +180,40 @@ Tests: `tests/test_parsers/`.
 
 Tests: `tests/test_connectors/` (all network/AWS calls mocked — no real
 credentials needed to run the suite).
+
+### Scanning a whole account
+
+Instead of listing every repo, `scan-all` can list an account for you:
+
+```yaml
+repos:
+  - github_org: acme                # an organisation (or a user's public repos)
+    exclude_repos: [".github", "docs-*"]
+    team: "@acme/platform"          # used for repos without CODEOWNERS
+  - codecommit_account: true        # every repo in the region
+    region: eu-west-1
+```
+
+Filters (all optional): `include` and `exclude_repos` (name patterns),
+`skip_archived` and `skip_forks` (both default to true), `pushed_within_days`,
+and `topics` (keep repos with any of them). Disabled and empty repos are always
+skipped. A repo that is also listed explicitly is scanned once, with the
+explicit settings.
+
+Run `depatlas scan-all --config depatlas-org.yml --list-only` first: it prints
+what the config resolves to and why each repo was filtered out, and downloads
+nothing.
+
+Things to know:
+- **Token scope.** Listing needs a token that can read the repos (`DEPATLAS_GITHUB_TOKEN`);
+  repos the token cannot see are not listed, so a short list can mean missing
+  access. Use a read-only token, and only run this from a private repo.
+- **Teams.** Cross-team alerts need ownership data. Repos with no CODEOWNERS and
+  no `team:` are still mapped, and `scan-all` prints how many have no team.
+- **Listing failures block the export** like any failed repo, unless you pass `--allow-partial`.
+- CodeCommit repos have no archived/fork/topic data, so only the name filters apply.
+- Every repo is downloaded on every run (no incremental scan yet), so a large
+  account means a long nightly job.
 
 ### Persistence and diffing
 
@@ -460,6 +494,7 @@ depatlas/
 │   ├── check.py          # `check`: the stateless pull-request comparison
 │   ├── discovery.py       # infer service names, import names, registry
 │   ├── orgscan.py          # `scan-all`: many repos into one graph
+│   ├── orgdiscovery.py      # which repos of a whole account to scan (filters)
 │   ├── workflow.py          # the scan pipeline shared by scan and scan-all
 │   ├── connectors/       # GitHub, AWS CodeCommit
 │   ├── parsers/          # python_parser (ast), java_parser (tree-sitter),

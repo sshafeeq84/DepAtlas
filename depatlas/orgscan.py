@@ -13,6 +13,10 @@ The config file lists the repos (YAML):
       - path: ./services/*         # local folders; a glob is one service each
       - codecommit: billing
         region: eu-west-1
+      - github_org: acme           # every repo of an organisation (or user), filtered
+        exclude_repos: [docs-*]    # see orgdiscovery.py for the filters
+      - codecommit_account: true   # every repo in the region
+        region: eu-west-1
     ownership_manifest: teams.yaml # optional depatlas.yaml (name -> team)
     exclude: ["generated/", "*.pb.java"]   # optional; skipped in every repo
     cache_dir: .depatlas/cache     # optional
@@ -34,15 +38,18 @@ from typing import Callable
 import yaml
 
 from depatlas.connectors.codecommit import fetch_repo as fetch_codecommit_repo
+from depatlas.connectors.codecommit import list_repos as list_codecommit_repos
 from depatlas.connectors.codecommit import get_client as get_codecommit_client
 from depatlas.connectors.github import fetch_repo as fetch_github_repo
 from depatlas.connectors.github import get_token
+from depatlas.connectors.github import list_repos as list_github_repos
 from depatlas.discovery import (
     DiscoveredService,
     build_manifest,
     describe_service,
     find_codeowners,
 )
+from depatlas.orgdiscovery import RepoFilters, filter_repos, parse_filters
 from depatlas.ownership.manifest import parse_ownership_manifest
 from depatlas.workflow import resolve_languages, run_scan
 
@@ -58,6 +65,10 @@ class OrgRepo:
     team: str | None = None
     languages: tuple[str, ...] = ()
     exclude: tuple[str, ...] = ()
+    filters: RepoFilters | None = None  # set on github_org / codecommit_account entries
+
+
+ORG_KINDS = ("github_org", "codecommit_account")
 
 
 @dataclass
@@ -65,6 +76,9 @@ class OrgScanReport:
     scanned: list[dict] = field(default_factory=list)  # {"name","repo","edges"}
     failures: list[tuple[str, str]] = field(default_factory=list)  # (label, reason)
     registry: list[dict] = field(default_factory=list)
+    listed: list[str] = field(default_factory=list)  # repos found by org entries
+    skipped: list[tuple[str, str]] = field(default_factory=list)  # (repo, why it was filtered out)
+    without_ownership: list[str] = field(default_factory=list)  # no CODEOWNERS and no team
 
 
 def _exclude_list(value, where: str) -> tuple[str, ...]:
@@ -92,11 +106,19 @@ def load_org_config(path: Path) -> tuple[list[OrgRepo], dict]:
         where = f"{path}, repos entry {index}"
         if not isinstance(entry, dict):
             raise ValueError(f"{where}: expected a mapping like '- github: owner/repo'")
-        kinds = [k for k in ("github", "codecommit", "path") if k in entry]
+        kinds = [k for k in ("github", "codecommit", "path", *ORG_KINDS) if k in entry]
         if len(kinds) != 1:
-            raise ValueError(f"{where}: give exactly one of github, codecommit or path")
+            raise ValueError(
+                f"{where}: give exactly one of github, codecommit, path, github_org or codecommit_account"
+            )
         kind = kinds[0]
-        target = str(entry[kind])
+        target = "account" if kind == "codecommit_account" else str(entry[kind])
+        if kind == "github_org" and ("/" in target or not target.strip()):
+            raise ValueError(f"{where}: github_org must be an account name like 'acme', got '{target}'")
+        if kind in ORG_KINDS and entry.get("name"):
+            raise ValueError(f"{where}: 'name' cannot be used with {kind} (it covers many repos)")
+        if kind == "codecommit_account" and entry[kind] in (False, None):
+            raise ValueError(f"{where}: codecommit_account must be true")
         if kind == "github" and "/" not in target:
             raise ValueError(f"{where}: github must be 'owner/repo', got '{target}'")
         language = entry.get("language") or []
@@ -120,6 +142,11 @@ def load_org_config(path: Path) -> tuple[list[OrgRepo], dict]:
                 raise ValueError(f"{where}: 'name' cannot be used with a pattern matching several folders")
             for match in matches:
                 repos.append(OrgRepo(label=f"path:{match}", kind="path", target=str(match), **common))
+        elif kind in ORG_KINDS:
+            label = f"github_org:{target}" if kind == "github_org" else f"codecommit_account:{common['region']}"
+            repos.append(
+                OrgRepo(label=label, kind=kind, target=target, filters=parse_filters(entry, where), **common)
+            )
         else:
             repos.append(OrgRepo(label=f"{kind}:{target}", kind=kind, target=target, **common))
 
@@ -133,6 +160,60 @@ def load_org_config(path: Path) -> tuple[list[OrgRepo], dict]:
     return repos, settings
 
 
+def _codecommit_client(state: dict, region: str):
+    if ("cc", region) not in state:  # one client per region, not one per repo
+        state[("cc", region)] = get_codecommit_client(region)
+    return state[("cc", region)]
+
+
+def expand_orgs(
+    repos: list[OrgRepo], state: dict, log: Callable[[str], None]
+) -> tuple[list[OrgRepo], list[tuple[str, str]], list[tuple[str, str]]]:
+    """Replace each github_org / codecommit_account entry with the repos it
+    lists, after filtering. Returns (repos, failures, skipped). A repo that is
+    also listed explicitly (or by an earlier org entry) is scanned once, with
+    the explicit settings.
+    """
+    seen = {(r.kind, r.target.lower()) for r in repos if r.kind in ("github", "codecommit")}
+    out: list[OrgRepo] = []
+    failures: list[tuple[str, str]] = []
+    skipped: list[tuple[str, str]] = []
+    for repo in repos:
+        if repo.kind not in ORG_KINDS:
+            out.append(repo)
+            continue
+        try:
+            log(f"Listing {repo.label}...")
+            if repo.kind == "github_org":
+                state.setdefault("token", get_token())
+                listed = list_github_repos(repo.target, state["token"])
+                kind = "github"
+            else:
+                listed = list_codecommit_repos(_codecommit_client(state, repo.region))
+                kind = "codecommit"
+            kept, dropped = filter_repos(listed, repo.filters or RepoFilters())
+            skipped.extend((f"{repo.label}/{name}", why) for name, why in dropped)
+            added = 0
+            for item in kept:
+                target = item.get("full_name") or item["name"]
+                if (kind, target.lower()) in seen:
+                    continue
+                seen.add((kind, target.lower()))
+                out.append(
+                    OrgRepo(
+                        label=f"{kind}:{target}", kind=kind, target=target, ref=repo.ref,
+                        region=repo.region, team=repo.team, languages=repo.languages,
+                        exclude=repo.exclude,
+                    )
+                )
+                added += 1
+            log(f"  {added} repo(s) to scan, {len(dropped)} filtered out")
+        except Exception as exc:  # a failed listing means an incomplete graph: report it
+            failures.append((repo.label, str(exc)))
+            log(f"  failed: {exc}")
+    return out, failures, skipped
+
+
 def _fetch(repo: OrgRepo, cache_dir: Path, state: dict) -> tuple[Path, str]:
     """(local folder, stable repo key) for a repo, downloading if remote."""
     if repo.kind == "path":
@@ -142,9 +223,7 @@ def _fetch(repo: OrgRepo, cache_dir: Path, state: dict) -> tuple[Path, str]:
         state.setdefault("token", get_token())
         owner, name = repo.target.split("/", 1)
         return fetch_github_repo(owner, name, state["token"], cache_dir, repo.ref), f"github:{repo.target}"
-    if ("cc", repo.region) not in state:  # one client per region, not one per repo
-        state[("cc", repo.region)] = get_codecommit_client(repo.region)
-    client = state[("cc", repo.region)]
+    client = _codecommit_client(state, repo.region)
     specifier = repo.ref if repo.ref != "HEAD" else ""
     return fetch_codecommit_repo(repo.target, client, cache_dir, specifier), f"codecommit:{repo.target}"
 
@@ -156,6 +235,7 @@ def scan_all(
     extractors: dict,
     cache_dir: Path | None = None,
     log: Callable[[str], None] = lambda message: None,
+    list_only: bool = False,
 ) -> OrgScanReport:
     repos, settings = load_org_config(config_path)
     cache = cache_dir or (Path(settings["cache_dir"]) if settings["cache_dir"] else Path(".depatlas/cache"))
@@ -166,6 +246,12 @@ def scan_all(
     )
     report = OrgScanReport()
     state: dict = {}
+
+    repos, listing_failures, report.skipped = expand_orgs(repos, state, log)
+    report.failures.extend(listing_failures)
+    if list_only:  # show what would be scanned; fetch nothing
+        report.listed = [r.label for r in repos]
+        return report
 
     # Pass 1: fetch and describe every repo.
     fetched: list[tuple[OrgRepo, Path, str, DiscoveredService]] = []
@@ -214,6 +300,8 @@ def scan_all(
                 alerts_enabled=False,
                 exclude=settings["exclude"] + repo.exclude,
             )
+            if not (codeowners or service.name in teams):
+                report.without_ownership.append(service.name)
             report.scanned.append({"name": service.name, "repo": key, "edges": len(result.edges)})
             log(f"Scanned {service.name}: {len(result.edges)} edge(s)")
         except Exception as exc:

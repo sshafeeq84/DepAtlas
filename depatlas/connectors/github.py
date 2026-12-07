@@ -116,3 +116,53 @@ def fetch_repo(owner: str, repo: str, token: str, cache_dir: Path, ref: str = "H
         return stable
     write_sha(extract_root, full_sha)  # recorded (possibly empty), never inherited
     return extract_root
+
+
+# Safety bound for listing: 100 repos per page x this many pages.
+MAX_LIST_PAGES = 100
+
+
+def list_repos(owner: str, token: str) -> list[dict]:
+    """Every repo of a GitHub organisation (or, if `owner` is a user, that
+    user's public repos), as the API describes them: name, full_name,
+    archived, fork, disabled, size, pushed_at, topics, private.
+
+    Follows pagination. Needs a token that can read the repos; private repos
+    the token cannot see are simply not listed, so a short list can mean
+    missing access rather than missing repos.
+    """
+    results: list[dict] = []
+    for base in (f"/orgs/{owner}/repos", f"/users/{owner}/repos"):
+        url = f"{GITHUB_API_BASE}{base}"
+        params = {"per_page": 100, "type": "all"}
+        results = []
+        for _ in range(MAX_LIST_PAGES):
+            try:
+                response = requests.get(url, headers=_auth_headers(token), params=params, timeout=30)
+            except requests.RequestException as exc:
+                raise GitHubConnectorError(f"Failed to reach GitHub API: {exc}") from exc
+            if response.status_code == 404 and base.startswith("/orgs/") and not results:
+                break  # not an organisation: try it as a user
+            if response.status_code == 401:
+                raise GitHubConnectorError("GitHub token is invalid or expired.")
+            if response.status_code == 403:
+                raise GitHubConnectorError(
+                    f"GitHub refused to list '{owner}' (rate limit, or the token lacks access): "
+                    f"{response.text[:200]}"
+                )
+            if response.status_code == 404:
+                raise GitHubConnectorError(f"'{owner}' not found (or token lacks access).")
+            if response.status_code != 200:
+                raise GitHubConnectorError(
+                    f"GitHub API returned {response.status_code} listing {owner}: {response.text[:200]}"
+                )
+            results.extend(response.json())
+            next_url = response.links.get("next", {}).get("url")
+            if not next_url:
+                return results
+            url, params = next_url, None  # the next link already carries the query
+        else:
+            raise GitHubConnectorError(
+                f"'{owner}' has more than {MAX_LIST_PAGES * 100} repos; list them explicitly instead."
+            )
+    return results
