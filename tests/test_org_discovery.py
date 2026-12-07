@@ -263,3 +263,84 @@ def test_missing_team_data_is_called_out(tmp_path, fake_github):
     r = CliRunner().invoke(cli, ["scan-all", "--config", str(cfg), "--db", str(tmp_path / "g.db")])
     assert r.exit_code == 0, r.output
     assert "no CODEOWNERS" in r.output and "NEW_CROSS_TEAM_DEPENDENCY" in r.output
+
+
+# ---- personal accounts: private repos need the token's own listing ----
+
+
+def _router(routes, seen):
+    """A fake requests.get that answers by URL path and records what was asked."""
+
+    def fake(url, headers=None, params=None, timeout=None):
+        path = url.replace("https://api.github.com", "")
+        seen.append((path, dict(params or {})))
+        return routes.get(path, _Resp(404))
+
+    return fake
+
+
+def test_own_account_lists_private_repos(monkeypatch):
+    seen = []
+    routes = {
+        "/user": _Resp(data={"login": "Me"}),
+        "/user/repos": _Resp(data=[{"name": "pub", "private": False}, {"name": "secret", "private": True}]),
+        "/users/me/repos": _Resp(data=[{"name": "pub", "private": False}]),
+    }
+    monkeypatch.setattr(requests, "get", _router(routes, seen))
+    notes = []
+    repos = gh.list_repos("me", "t", notes)
+    assert [r["name"] for r in repos] == ["pub", "secret"]
+    assert ("/user/repos", {"per_page": 100, "affiliation": "owner"}) in seen
+    assert not any(path == "/users/me/repos" for path, _ in seen)
+    assert notes == []
+
+
+def test_another_users_account_is_public_only_and_says_so(monkeypatch):
+    seen = []
+    routes = {
+        "/user": _Resp(data={"login": "me"}),
+        "/users/other/repos": _Resp(data=[{"name": "pub"}]),
+    }
+    monkeypatch.setattr(requests, "get", _router(routes, seen))
+    notes = []
+    assert [r["name"] for r in gh.list_repos("other", "t", notes)] == ["pub"]
+    assert len(notes) == 1 and "public" in notes[0] and "'me'" in notes[0]
+    assert not any(path == "/user/repos" for path, _ in seen)
+
+
+def test_unknown_token_owner_falls_back_to_public_with_a_note(monkeypatch):
+    routes = {"/user": _Resp(403), "/users/me/repos": _Resp(data=[{"name": "pub"}])}
+    monkeypatch.setattr(requests, "get", _router(routes, []))
+    notes = []
+    assert [r["name"] for r in gh.list_repos("me", "t", notes)] == ["pub"]
+    assert len(notes) == 1 and "private repos need a token that belongs to me" in notes[0]
+
+
+def test_an_organisation_never_asks_who_the_token_is(monkeypatch):
+    seen = []
+    routes = {"/orgs/acme/repos": _Resp(data=[{"name": "a"}])}
+    monkeypatch.setattr(requests, "get", _router(routes, seen))
+    assert [r["name"] for r in gh.list_repos("acme", "t")] == ["a"]
+    assert [path for path, _ in seen] == ["/orgs/acme/repos"]
+
+
+def test_an_invalid_token_is_reported_when_checking_who_it_is(monkeypatch):
+    routes = {"/user": _Resp(401)}
+    monkeypatch.setattr(requests, "get", _router(routes, []))
+    with pytest.raises(gh.GitHubConnectorError, match="invalid"):
+        gh.list_repos("me", "t")
+
+
+def test_list_only_shows_the_public_only_note(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEPATLAS_GITHUB_TOKEN", "t")
+    routes = {
+        "/user": _Resp(data={"login": "someone-else"}),
+        "/users/acme-user/repos": _Resp(data=[_repo("x")]),
+    }
+    monkeypatch.setattr(requests, "get", _router(routes, []))
+    cfg = _cfg(tmp_path, "repos:\n  - github_org: acme-user\n")
+    r = CliRunner().invoke(cli, ["scan-all", "--config", str(cfg), "--db", str(tmp_path / "g.db"), "--list-only"])
+    assert r.exit_code == 0, r.output
+    assert "note:" in r.output and "only acme-user's public repos" in r.output
+    report = scan_all(cfg, tmp_path / "g.db", PARSERS, SIGNATURE_EXTRACTORS, list_only=True)
+    assert len(report.notes) == 1

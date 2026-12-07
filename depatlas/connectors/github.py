@@ -122,47 +122,91 @@ def fetch_repo(owner: str, repo: str, token: str, cache_dir: Path, ref: str = "H
 MAX_LIST_PAGES = 100
 
 
-def list_repos(owner: str, token: str) -> list[dict]:
-    """Every repo of a GitHub organisation (or, if `owner` is a user, that
-    user's public repos), as the API describes them: name, full_name,
-    archived, fork, disabled, size, pushed_at, topics, private.
-
-    Follows pagination. Needs a token that can read the repos; private repos
-    the token cannot see are simply not listed, so a short list can mean
-    missing access rather than missing repos.
-    """
+def _get_pages(
+    url: str, params: dict | None, token: str, owner: str, missing_ok: bool = False
+) -> list[dict] | None:
+    """All pages of a listing. Returns None when the first page is a 404 and
+    `missing_ok` is set (the caller then tries something else)."""
     results: list[dict] = []
-    for base in (f"/orgs/{owner}/repos", f"/users/{owner}/repos"):
-        url = f"{GITHUB_API_BASE}{base}"
-        params = {"per_page": 100, "type": "all"}
-        results = []
-        for _ in range(MAX_LIST_PAGES):
-            try:
-                response = requests.get(url, headers=_auth_headers(token), params=params, timeout=30)
-            except requests.RequestException as exc:
-                raise GitHubConnectorError(f"Failed to reach GitHub API: {exc}") from exc
-            if response.status_code == 404 and base.startswith("/orgs/") and not results:
-                break  # not an organisation: try it as a user
-            if response.status_code == 401:
-                raise GitHubConnectorError("GitHub token is invalid or expired.")
-            if response.status_code == 403:
-                raise GitHubConnectorError(
-                    f"GitHub refused to list '{owner}' (rate limit, or the token lacks access): "
-                    f"{response.text[:200]}"
-                )
-            if response.status_code == 404:
-                raise GitHubConnectorError(f"'{owner}' not found (or token lacks access).")
-            if response.status_code != 200:
-                raise GitHubConnectorError(
-                    f"GitHub API returned {response.status_code} listing {owner}: {response.text[:200]}"
-                )
-            results.extend(response.json())
-            next_url = response.links.get("next", {}).get("url")
-            if not next_url:
-                return results
-            url, params = next_url, None  # the next link already carries the query
-        else:
+    for _ in range(MAX_LIST_PAGES):
+        try:
+            response = requests.get(url, headers=_auth_headers(token), params=params, timeout=30)
+        except requests.RequestException as exc:
+            raise GitHubConnectorError(f"Failed to reach GitHub API: {exc}") from exc
+        if response.status_code == 404 and missing_ok and not results:
+            return None
+        if response.status_code == 401:
+            raise GitHubConnectorError("GitHub token is invalid or expired.")
+        if response.status_code == 403:
             raise GitHubConnectorError(
-                f"'{owner}' has more than {MAX_LIST_PAGES * 100} repos; list them explicitly instead."
+                f"GitHub refused to list '{owner}' (rate limit, or the token lacks access): "
+                f"{response.text[:200]}"
             )
-    return results
+        if response.status_code == 404:
+            raise GitHubConnectorError(f"'{owner}' not found (or token lacks access).")
+        if response.status_code != 200:
+            raise GitHubConnectorError(
+                f"GitHub API returned {response.status_code} listing {owner}: {response.text[:200]}"
+            )
+        results.extend(response.json())
+        next_url = response.links.get("next", {}).get("url")
+        if not next_url:
+            return results
+        url, params = next_url, None  # the next link already carries the query
+    raise GitHubConnectorError(
+        f"'{owner}' has more than {MAX_LIST_PAGES * 100} repos; list them explicitly instead."
+    )
+
+
+def _token_login(token: str) -> str | None:
+    """The login the token belongs to, or None if GitHub will not say."""
+    try:
+        response = requests.get(f"{GITHUB_API_BASE}/user", headers=_auth_headers(token), timeout=30)
+    except requests.RequestException as exc:
+        raise GitHubConnectorError(f"Failed to reach GitHub API: {exc}") from exc
+    if response.status_code == 401:
+        raise GitHubConnectorError("GitHub token is invalid or expired.")
+    if response.status_code != 200:
+        return None
+    data = response.json()
+    login = data.get("login") if isinstance(data, dict) else None
+    return login if isinstance(login, str) else None
+
+
+def list_repos(owner: str, token: str, notes: list[str] | None = None) -> list[dict]:
+    """Every repo of a GitHub organisation or user, as the API describes them:
+    name, full_name, archived, fork, disabled, size, pushed_at, topics, private.
+
+    - An organisation: every repo the token can see, private ones included.
+    - The user the token belongs to: the repos they own, private ones included
+      (GitHub's public listing for a user would leave those out).
+    - Any other user: public repos only, and a line is added to `notes`.
+
+    Follows pagination. Repos the token cannot see are simply not listed, so a
+    short list can mean missing access rather than missing repos.
+    """
+    if notes is None:
+        notes = []
+    repos = _get_pages(
+        f"{GITHUB_API_BASE}/orgs/{owner}/repos", {"per_page": 100, "type": "all"}, token, owner, missing_ok=True
+    )
+    if repos is not None:
+        return repos
+    login = _token_login(token)
+    if login and login.lower() == owner.lower():
+        return _get_pages(
+            f"{GITHUB_API_BASE}/user/repos", {"per_page": 100, "affiliation": "owner"}, token, owner
+        ) or []
+    if login:
+        notes.append(
+            f"'{owner}' is a user account and the token belongs to '{login}', so only {owner}'s "
+            "public repos are listed."
+        )
+    else:
+        notes.append(
+            f"'{owner}' is a user account and GitHub did not say whose token this is, so only "
+            f"{owner}'s public repos are listed; private repos need a token that belongs to {owner}."
+        )
+    return _get_pages(
+        f"{GITHUB_API_BASE}/users/{owner}/repos", {"per_page": 100, "type": "owner"}, token, owner
+    ) or []

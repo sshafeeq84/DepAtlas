@@ -33,7 +33,7 @@ v1 core complete. Three language parsers, three
 code sources, a persisted queryable graph with history and diffing, full
 ownership resolution, all five spec'd alert types (including
 signature-level breaking-change detection), and both JSON and DOT
-export — all covered by 403 passing tests. Some gaps are known and listed
+export — all covered by 409 passing tests. Some gaps are known and listed
 in [Known limitations](#known-limitations).
 
 | Area | What's there |
@@ -208,6 +208,9 @@ Things to know:
 - **Token scope.** Listing needs a token that can read the repos (`DEPATLAS_GITHUB_TOKEN`);
   repos the token cannot see are not listed, so a short list can mean missing
   access. Use a read-only token, and only run this from a private repo.
+- **Personal accounts.** For a user (not an organisation), private repos are listed
+  only when the token belongs to that same user; for anyone else's account only
+  public repos are listed, and `--list-only` says so.
 - **Teams.** Cross-team alerts need ownership data. Repos with no CODEOWNERS and
   no `team:` are still mapped, and `scan-all` prints how many have no team.
 - **Listing failures block the export** like any failed repo, unless you pass `--allow-partial`.
