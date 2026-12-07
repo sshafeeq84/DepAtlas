@@ -921,6 +921,12 @@ def discover(root: Path, depth: int, output_path: Path | None) -> None:
 )
 @click.option("--reset", is_flag=True, help="Start from an empty database.")
 @click.option(
+    "--list-only",
+    is_flag=True,
+    help="Only list the repos the config resolves to (after github_org / codecommit_account "
+    "filtering) and what was filtered out; fetch and scan nothing.",
+)
+@click.option(
     "--allow-partial",
     is_flag=True,
     help="Write the export even if some repos failed (default: write nothing and exit 1).",
@@ -931,6 +937,7 @@ def scan_all_command(
     export_path: Path | None,
     cache_dir: Path | None,
     reset: bool,
+    list_only: bool,
     allow_partial: bool,
 ) -> None:
     """Scan every repo in a config file into one graph.
@@ -941,17 +948,41 @@ def scan_all_command(
     (and then writes no export unless --allow-partial), so a half-built
     graph is never published by mistake.
     """
-    if reset:
+    if reset and not list_only:
         for suffix in ("", "-wal", "-shm"):
             Path(str(db_path) + suffix).unlink(missing_ok=True)
     try:
-        report = scan_all(config_path, db_path, PARSERS, SIGNATURE_EXTRACTORS, cache_dir, _log)
+        report = scan_all(
+            config_path, db_path, PARSERS, SIGNATURE_EXTRACTORS, cache_dir, _log, list_only=list_only
+        )
     except ValueError as exc:
         raise click.ClickException(str(exc))
+
+    if list_only:
+        click.echo(f"{len(report.listed)} repo(s) would be scanned:")
+        for label in report.listed:
+            click.echo(f"  {label}")
+        if report.skipped:
+            click.echo(f"\n{len(report.skipped)} filtered out:")
+            for label, why in report.skipped:
+                click.echo(f"  {label}: {why}")
+        if report.failures:
+            click.echo(f"\n{len(report.failures)} listing(s) failed:", err=True)
+            for label, reason in report.failures:
+                click.echo(f"  {label}: {reason}", err=True)
+            raise click.exceptions.Exit(1)
+        return
 
     click.echo(f"\nScanned {len(report.scanned)} repo(s):")
     for item in report.scanned:
         click.echo(f"  {item['name']}: {item['edges']} edge(s)")
+    if report.without_ownership:
+        click.echo(
+            f"\nnote: {len(report.without_ownership)} of {len(report.scanned)} repo(s) have no CODEOWNERS "
+            "and no team in the config, so NEW_CROSS_TEAM_DEPENDENCY cannot fire for them "
+            "(add `team:` per repo or an `ownership_manifest:`).",
+            err=True,
+        )
     if report.failures:
         click.echo(f"\n{len(report.failures)} repo(s) failed:", err=True)
         for label, reason in report.failures:

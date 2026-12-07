@@ -130,3 +130,15 @@ def fetch_repo(repo_name: str, client, cache_dir: Path, commit_specifier: str = 
 
     write_sha(extract_root, commit_ids[0] if commit_ids else None)
     return extract_root
+
+
+def list_repos(client) -> list[dict]:
+    """Every CodeCommit repository in the client's account and region, as
+    {"name": ...} dicts."""
+    names: list[dict] = []
+    try:
+        for page in client.get_paginator("list_repositories").paginate():
+            names.extend({"name": r["repositoryName"]} for r in page.get("repositories", []))
+    except (BotoCoreError, ClientError) as exc:
+        raise CodeCommitConnectorError(f"Could not list CodeCommit repositories: {exc}") from exc
+    return names

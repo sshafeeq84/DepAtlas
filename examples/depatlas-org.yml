@@ -1,8 +1,9 @@
 # Which repos make up your system. `depatlas scan-all --config depatlas-org.yml`
 # reads this; names and the links between repos are inferred from the code.
 #
-# List repos by hand, or generate the list:
-#   gh repo list YOUR-ORG --limit 200 --json nameWithOwner --jq '.[] | "  - github: " + .nameWithOwner'
+# List repos by hand, or let depatlas list a whole account (see the commented
+# `github_org` entry below). `depatlas scan-all --list-only` shows what an
+# account entry resolves to without fetching anything.
 repos:
   - github: YOUR-ORG/payments
   - github: YOUR-ORG/orders
@@ -10,6 +11,16 @@ repos:
   - github: YOUR-ORG/billing
     ref: main                       # default: the repo's default branch
     name: billing-service           # default: inferred (spring.application.name, pyproject, package.json...)
+  # Every repo of an organisation (or user), filtered. Defaults skip archived
+  # repos, forks, disabled and empty repos.
+  # - github_org: YOUR-ORG
+  #   include: ["svc-*"]          # name patterns (default: all)
+  #   exclude_repos: [".github", "docs-*"]
+  #   pushed_within_days: 365
+  #   topics: [service]          # keep repos with any of these topics
+  #   team: "@YOUR-ORG/platform"  # for repos without CODEOWNERS
+  # - codecommit_account: true   # every repo in the region
+  #   region: eu-west-1
   # Several services in one repo: a glob after a checkout (one service per folder)
   # - path: ./checkouts/monorepo/services/*
 
