@@ -79,6 +79,7 @@ class OrgScanReport:
     listed: list[str] = field(default_factory=list)  # repos found by org entries
     skipped: list[tuple[str, str]] = field(default_factory=list)  # (repo, why it was filtered out)
     without_ownership: list[str] = field(default_factory=list)  # no CODEOWNERS and no team
+    notes: list[str] = field(default_factory=list)  # things to know about how repos were listed
 
 
 def _exclude_list(value, where: str) -> tuple[str, ...]:
@@ -167,7 +168,10 @@ def _codecommit_client(state: dict, region: str):
 
 
 def expand_orgs(
-    repos: list[OrgRepo], state: dict, log: Callable[[str], None]
+    repos: list[OrgRepo],
+    state: dict,
+    log: Callable[[str], None],
+    notes_out: list[str] | None = None,
 ) -> tuple[list[OrgRepo], list[tuple[str, str]], list[tuple[str, str]]]:
     """Replace each github_org / codecommit_account entry with the repos it
     lists, after filtering. Returns (repos, failures, skipped). A repo that is
@@ -186,7 +190,12 @@ def expand_orgs(
             log(f"Listing {repo.label}...")
             if repo.kind == "github_org":
                 state.setdefault("token", get_token())
-                listed = list_github_repos(repo.target, state["token"])
+                notes: list[str] = []
+                listed = list_github_repos(repo.target, state["token"], notes)
+                for note in notes:
+                    log(f"  note: {note}")
+                    if notes_out is not None:
+                        notes_out.append(note)
                 kind = "github"
             else:
                 listed = list_codecommit_repos(_codecommit_client(state, repo.region))
@@ -247,7 +256,7 @@ def scan_all(
     report = OrgScanReport()
     state: dict = {}
 
-    repos, listing_failures, report.skipped = expand_orgs(repos, state, log)
+    repos, listing_failures, report.skipped = expand_orgs(repos, state, log, report.notes)
     report.failures.extend(listing_failures)
     if list_only:  # show what would be scanned; fetch nothing
         report.listed = [r.label for r in repos]

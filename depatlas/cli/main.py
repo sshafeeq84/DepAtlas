@@ -962,6 +962,8 @@ def scan_all_command(
         click.echo(f"{len(report.listed)} repo(s) would be scanned:")
         for label in report.listed:
             click.echo(f"  {label}")
+        for note in report.notes:
+            click.echo(f"\nnote: {note}")
         if report.skipped:
             click.echo(f"\n{len(report.skipped)} filtered out:")
             for label, why in report.skipped:
