@@ -2,29 +2,70 @@
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
-*(Originally released as DepGraph — renamed to DepAtlas. The original
-design doc in [`docs/SPEC.pdf`](https://github.com/sshafeeq84/DepAtlas/blob/main/docs/SPEC.pdf) predates the rename and
-still uses the old name.)*
+**Know who your change will break before you merge it.**
 
-DepAtlas reads your codebase and builds a living dependency graph across
-services, teams, and repositories — so blockers surface before they cost
-you a sprint.
+DepAtlas reads your source code (Python, Java, JavaScript/TypeScript), builds a
+service-to-service dependency graph across your repositories, and checks every
+pull request against it: a breaking change to a function other services call,
+or a new dependency on another team's service.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/sshafeeq84/DepAtlas/main/docs/images/depatlas-check-demo.png" alt="Terminal output of depatlas check on two pull requests: a HIGH breaking-change alert (exit status 3) and a MEDIUM new cross-team dependency alert" width="850">
+</p>
+
+*Real output from `depatlas check` on two small demo services; the first one is reproduced below.*
+
+**How teams use it**
+
+1. A nightly job runs `depatlas scan-all` over your repos (or a whole GitHub
+   organisation) and publishes one graph file.
+2. Each pull request runs
+   `depatlas check --base origin/main --graph org-graph.json --fail-on high`.
+3. It runs in your own CI. There is no server, nothing leaves your
+   environment, and the PR check needs no database.
+
+**Try it on two small repos** (needs `git` and Python 3.10+). Create two small git
+repos, `payments/` and `checkout/`, each with a `pyproject.toml` (`name = "payments"`
+and `name = "checkout"`) and a `.github/CODEOWNERS`. `payments` has
+`payments/api.py` with `def charge(order_id, amount)`, and `checkout` has
+`from payments.api import charge` in `checkout/flow.py`. Commit both on `main`, then:
+
+```bash
+pip install depatlas
+
+# org.yml lists the repos:
+#   repos:
+#     - path: payments
+#     - path: checkout
+depatlas scan-all --config org.yml --export org-graph.json
+
+# On a branch of payments that adds a required parameter to charge():
+cd payments
+depatlas check --base main --graph ../org-graph.json --fail-on high
+# [HIGH] BREAKING_CHANGE (payments): Signature of 'charge' changed in payments:
+#        new required parameter 'currency' (has 1 known dependent(s))
+# exit status 3
+```
+
+**What it can't do.** It is static analysis: calls routed through a gateway,
+built from a base URL, or made dynamically are invisible unless you add registry
+entries. Alerts about teams need CODEOWNERS (or a team in the config). It is an
+early, single-maintainer project; see [Known limitations](#known-limitations).
+
+DepAtlas started life as DepGraph and was renamed; the
+[original design doc](https://github.com/sshafeeq84/DepAtlas/blob/main/docs/SPEC.pdf)
+still uses the old name.
+
+## Why
 
 Engineering organizations above a certain size develop an invisible
-coordination tax: teams block each other without knowing it, status
-updates are written from memory, and nobody has a system that actually
-knows what depends on what. DepAtlas reads the code itself — the one
-source of truth that can't drift out of date — and turns it into a
-queryable graph, automatically.
-
-Full original design in [`docs/SPEC.pdf`](https://github.com/sshafeeq84/DepAtlas/blob/main/docs/SPEC.pdf).
+coordination tax: teams block each other without knowing it, and nobody has a
+system that actually knows what depends on what. DepAtlas reads the code
+itself, the one source of truth that can't drift out of date, and turns it into
+a queryable graph automatically.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/sshafeeq84/DepAtlas/main/docs/images/example_dependency_graph.png" alt="Example dependency graph exported by depatlas, showing five services colored by owning team, generated with depatlas export --format dot" width="850">
-</p>
-
-<p align="center">
-  <img src="https://raw.githubusercontent.com/sshafeeq84/DepAtlas/main/docs/images/example_alerts_terminal.png" alt="Terminal output showing depatlas detecting a new cross-team dependency" width="850">
 </p>
 
 ## Status
