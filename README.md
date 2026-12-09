@@ -20,7 +20,9 @@ or a new dependency on another team's service.
 1. A nightly job runs `depatlas scan-all` over your repos (or a whole GitHub
    organisation) and publishes one graph file.
 2. Each pull request runs
-   `depatlas check --base origin/main --graph org-graph.json --fail-on high`.
+   `depatlas check --base origin/main --graph org-graph.json --fail-on high`
+   (or use the [DepAtlas PR check](https://github.com/sshafeeq84/depatlas-action)
+   GitHub Action, which does this for you).
 3. It runs in your own CI. There is no server, nothing leaves your
    environment, and the PR check needs no database.
 
@@ -359,6 +361,22 @@ repo), and give pull-request jobs a **separate token that can read only that
 repo**, not the nightly token that can read every repo. Pull requests from
 forks are skipped, and GitHub counts a skipped required check as passing, so
 they are not gated.
+
+**As a GitHub Action.** If you would rather not write the pull-request workflow
+yourself, [`sshafeeq84/depatlas-action`](https://github.com/sshafeeq84/depatlas-action)
+does it in one step: it installs a pinned `depatlas`, downloads the latest graph
+from your private config repo's release, runs `check`, and writes the result to
+the job summary.
+
+```yaml
+- uses: actions/checkout@v5
+  with:
+    fetch-depth: 0
+- uses: sshafeeq84/depatlas-action@v1
+  with:
+    graph-repo: your-org/depatlas-config
+    graph-token: ${{ secrets.DEPATLAS_GRAPH_TOKEN }}   # read-only, that repo only
+```
 
 The point-in-time alerts (`HIGH_FAN_IN`, `ORPHANED_SERVICE`,
 `UNOWNED_SERVICE`) describe the whole graph rather than a change, so they
